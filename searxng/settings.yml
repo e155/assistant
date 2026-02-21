@@ -1,0 +1,12 @@
+use_default_settings: true
+
+server:
+  secret_key: "VMDSKLRLKTDSJSKFGL;FG;LKDFJKLSDJWJGGD"
+  limiter: true
+  public_instance: false
+
+search:
+  formats:
+    - html
+    - json
+    - rss

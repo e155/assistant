@@ -3,7 +3,9 @@ services:
     image: searxng/searxng:latest
     container_name: searxng
     ports:
-      - "8080:8080"
+      - "8081:8080"
+    volumes:
+      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
     environment:
-      - BASE_URL=http://localhost:8080/
+      - BASE_URL=http://localhost:8081/
     restart: unless-stopped

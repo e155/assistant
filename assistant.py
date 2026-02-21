@@ -3,6 +3,8 @@ import queue
 import tempfile
 import wave
 import subprocess
+import re
+import xml.etree.ElementTree as ET
 from collections import deque
 import requests
 import numpy as np
@@ -16,6 +18,8 @@ from faster_whisper import WhisperModel
 
 MODEL_NAME = "gpt-oss:20b"
 OLLAMA_URL = "http://localhost:11434"
+SEARXNG_URL = "http://localhost:8081/search"
+SEARCH_RESULTS = 6
 
 # Piper wrapper (у тебя уже работает)
 PIPER_BIN = "/home/user/piper/piper-tts.sh"
@@ -239,6 +243,166 @@ def ask_ollama(user_text: str) -> str:
     trim_chat_history()
     return answer
 
+def extract_internet_search_query(text: str) -> str | None:
+    match = re.match(r"^\s*найди в интернет(?:е)?\s*(.*)$", text.lower())
+    if not match:
+        return None
+    return match.group(1).strip()
+
+def _searxng_candidate_urls() -> list[str]:
+    base = SEARXNG_URL.rstrip("/")
+    if base.endswith("/search"):
+        return [base]
+    return [f"{base}/search", base]
+
+def _parse_searxng_json_response(resp: requests.Response) -> dict:
+    # SearXNG иногда отвечает HTML (ошибка/редирект), даже если запрошен format=json.
+    # В этом случае даем понятную диагностику вместо "Expecting value".
+    content_type = (resp.headers.get("content-type") or "").lower()
+    if "json" not in content_type:
+        preview = (resp.text or "").strip().replace("\n", " ")[:180]
+        raise requests.RequestException(
+            f"Неверный content-type: {content_type or 'unknown'}, "
+            f"status={resp.status_code}, body='{preview}'"
+        )
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        preview = (resp.text or "").strip().replace("\n", " ")[:180]
+        raise requests.RequestException(
+            f"Ответ не JSON: status={resp.status_code}, body='{preview}'"
+        ) from exc
+    if not isinstance(data, dict):
+        raise requests.RequestException(
+            f"Некорректный JSON-формат ответа: {type(data).__name__}"
+        )
+    return data
+
+def _parse_searxng_rss_response(resp: requests.Response, max_results: int) -> list[dict]:
+    body = (resp.text or "").strip()
+    if not body:
+        raise requests.RequestException("RSS-ответ пустой")
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError as exc:
+        preview = body.replace("\n", " ")[:180]
+        raise requests.RequestException(
+            f"Не удалось распарсить RSS: status={resp.status_code}, body='{preview}'"
+        ) from exc
+
+    items = root.findall(".//item")
+    results: list[dict] = []
+    for item in items[:max_results]:
+        title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+        desc = (item.findtext("description") or "").strip()
+        if not (title or link or desc):
+            continue
+        results.append({"title": title, "url": link, "content": desc})
+    return results
+
+def search_searxng(query: str, max_results: int = SEARCH_RESULTS) -> list[dict]:
+    base_params = {
+        "q": query,
+        "language": "ru",
+        "safesearch": 1,
+    }
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "voice-assistant/1.0 (+searxng-json-client)",
+    }
+    last_exc: Exception | None = None
+
+    for url in _searxng_candidate_urls():
+        try:
+            r = requests.get(
+                url,
+                params={**base_params, "format": "json"},
+                headers=headers,
+                timeout=20,
+            )
+            r.raise_for_status()
+            payload = _parse_searxng_json_response(r)
+            return payload.get("results", [])[:max_results]
+        except requests.RequestException as exc:
+            last_exc = exc
+            try:
+                r = requests.get(
+                    url,
+                    params={**base_params, "format": "rss"},
+                    headers=headers,
+                    timeout=20,
+                )
+                r.raise_for_status()
+                results = _parse_searxng_rss_response(r, max_results)
+                if results:
+                    return results
+            except requests.RequestException as rss_exc:
+                last_exc = rss_exc
+                continue
+
+    if last_exc:
+        raise last_exc
+    raise requests.RequestException("SearXNG request failed without explicit error")
+
+def summarize_search_results(user_query: str, results: list[dict]) -> str:
+    if not results:
+        return "По запросу ничего не нашлось."
+
+    context_lines = []
+    for idx, item in enumerate(results, start=1):
+        title = (item.get("title") or "").strip()
+        url = (item.get("url") or "").strip()
+        snippet = (item.get("content") or "").strip()
+        context_lines.append(
+            f"{idx}. Заголовок: {title}\nURL: {url}\nФрагмент: {snippet}"
+        )
+    context = "\n\n".join(context_lines)
+
+    r = requests.post(
+        f"{OLLAMA_URL}/api/chat",
+        json={
+            "model": MODEL_NAME,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "Ты делаешь краткую сводку результатов веб-поиска на русском. "
+                        "Дай 2-4 предложения по сути. Не используй markdown и списки. "
+                        "Если данные противоречивы или слабые, скажи об этом явно."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"Запрос пользователя: {user_query}\n\n"
+                        f"Результаты поиска:\n{context}"
+                    ),
+                },
+            ],
+            "stream": False,
+            "options": {"temperature": 0.2, "num_predict": 240},
+        },
+        timeout=120,
+    )
+    r.raise_for_status()
+    return r.json()["message"]["content"].strip()
+
+def web_search_and_summarize(text: str) -> str | None:
+    query = extract_internet_search_query(text)
+    if query is None:
+        return None
+    if not query:
+        return "После фразы 'найди в интернет' нужно добавить сам запрос."
+    try:
+        results = search_searxng(query, SEARCH_RESULTS)
+        return summarize_search_results(query, results)
+    except requests.RequestException as exc:
+        return (
+            "Не удалось выполнить поиск через SearXNG. "
+            f"Детали: {exc}. Проверь сервис на localhost:8081."
+        )
+
 def speak(text: str):
     subprocess.run(
         [PIPER_BIN, "--model", PIPER_MODEL, "--output_file", TTS_WAV_PATH],
@@ -310,7 +474,9 @@ def main():
                 answer = "Слушаю."
             else:
                 print("Вы:", text)
-                answer = ask_ollama(text)
+                answer = web_search_and_summarize(text)
+                if answer is None:
+                    answer = ask_ollama(text)
 
             print("ИИ:", answer)
             speak(answer)
