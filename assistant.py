@@ -5,6 +5,8 @@ import wave
 import subprocess
 import re
 import xml.etree.ElementTree as ET
+import time
+from datetime import datetime
 from collections import deque
 import requests
 import numpy as np
@@ -16,34 +18,51 @@ from faster_whisper import WhisperModel
 # CONFIG
 # =========================
 
+# Сетевые адреса сервисов
 MODEL_NAME = "gpt-oss:20b"
 OLLAMA_URL = "http://localhost:11434"
 SEARXNG_URL = "http://localhost:8081/search"
-SEARCH_RESULTS = 6
 
-# Piper wrapper (у тебя уже работает)
+# Пути / файлы
+SEARCH_RESULTS = 6
+HISTORY_PATH = "history.txt"
 PIPER_BIN = "/home/user/piper/piper-tts.sh"
 PIPER_MODEL = "/home/user/piper/ru_RU-irina-medium.onnx"
 TTS_WAV_PATH = "/tmp/tts.wav"
+BEEP_WAV_PATH = "/tmp/wake_beep.wav"
 
+# Язык и параметры STT
+LANGUAGE = "ru"
+STT_DEVICE = "cuda"
+STT_COMPUTE_TYPE = "float16"
+WAKE_STT_MODEL = "base"
+MAIN_STT_MODEL = "small"
+STT_TEMPERATURE = 0.0
+STT_USE_VAD_FILTER = True
+STT_CONDITION_ON_PREVIOUS_TEXT = False
+WAKE_STT_BEAM_SIZE = 2
+MAIN_STT_BEAM_SIZE = 3
+
+# Аудио поток
 SAMPLERATE = 16000
 BLOCK_MS = 30
 BLOCKSIZE = int(SAMPLERATE * BLOCK_MS / 1000)
 
-# VAD
+# VAD и тайминги распознавания
 VAD_MODE = 2
-WAKE_MAX_SILENCE_BLOCKS = 20      # 20*30ms = 600ms (быстрый отклик wake)
-CMD_MAX_SILENCE_BLOCKS = 100      # 100*30ms = 3000ms (дольше ждать команду)
-FOLLOWUP_MAX_SILENCE_BLOCKS = 35  # 35*30ms = 1050ms (быстрее завершать доп. вопрос)
+WAKE_MAX_SILENCE_BLOCKS = 18      # 18*30ms = 540ms
+CMD_MAX_SILENCE_BLOCKS = 70       # 70*30ms = 2100ms
+FOLLOWUP_MAX_SILENCE_BLOCKS = 30  # 30*30ms = 900ms
 FOLLOWUP_START_TIMEOUT_SEC = 3.0  # ждать начало доп. вопроса не дольше 3 сек
+WAKE_POLL_START_TIMEOUT_SEC = 1.0 # шаг опроса wake-цикла
 MIN_SPEECH_BLOCKS = 5
-PRE_SPEECH_BLOCKS = 8             # 8*30ms = 240ms, чтобы не резать начало фраз
+PRE_SPEECH_BLOCKS = 12            # 12*30ms = 360ms, меньше риска "срезать" начало
 
-# Анти-галлюцинации
-MIN_AUDIO_SECONDS = 0.6
+# Отсечки шума / коротких фрагментов
+MIN_AUDIO_SECONDS = 0.7
 MIN_RMS = 180                  # 150–600 подстрой
 
-# "Wake word" на Whisper
+# Wake-фразы
 WAKE_PHRASES = [
     "ассистент",
     "компьютер",
@@ -51,29 +70,68 @@ WAKE_PHRASES = [
     "слушай ассистент",
 ]
 WAKE_MIN_RMS = 160
-WAKE_TIMEOUT_SEC = 0           # 0 = ждать бесконечно
+WAKE_TIMEOUT_SEC = 12          # 0 = ждать бесконечно
+
+# Генерация (обычный диалог)
+MAX_TURNS = 12
+MAX_RESPONSE_TOKENS = 512
+CHAT_TEMPERATURE = 0.3
+CHAT_TIMEOUT_SEC = 180
+
+# Генерация (суммаризация поиска)
+SEARCH_SUMMARY_TEMPERATURE = 0.2
+SEARCH_SUMMARY_MAX_TOKENS = 600
+SEARCH_SUMMARY_TIMEOUT_SEC = 120
+
+# Поиск SearXNG
+SEARXNG_LANGUAGE = "ru"
+SEARXNG_SAFESEARCH = 1
+SEARXNG_TIMEOUT_SEC = 20
+SEARXNG_USER_AGENT = "voice-assistant/1.0 (+searxng-json-client)"
+
+# Системные промпты модели
+SYSTEM_PROMPT = (
+    "Ты голосовой ассистент. Всегда отвечай по-русски. "
+    "Кратко: 1–3 предложения. Если неясно — задай 1 вопрос. Не используй в ответах markdown, списки, эмодзи. Пиши только текст без всяких пояснений."
+)
+SEARCH_SUMMARY_SYSTEM_PROMPT = (
+    "Ты делаешь краткую сводку результатов веб-поиска на русском. "
+    "Суммаризируй результаты поиска и дай ответ по сути вопроса. Не используй markdown и списки. "
+    "Если данные противоречивы или слабые, скажи об этом явно."
+)
+
+# Тексты интерфейса/ответов (для быстрой подстройки)
+WAKE_WAIT_TEXT = "🟡 Жду ключевую фразу (например: «ассистент») ..."
+WAKE_MISSED_TEXT = "🟠 Wake-фраза не обнаружена, перехожу к приему команды."
+COMMAND_PROMPT_TEXT = "🎤 Говорите команду..."
+FOLLOWUP_PROMPT_TEXT = "🎤 Доп. вопрос (3 сек)..."
+WAKE_ONLY_ANSWER = "Слушаю."
+EMPTY_MODEL_ANSWER = "Не удалось получить ответ. Повторите запрос."
+SEARCH_EMPTY_QUERY_TEXT = "После фразы 'найди в интернет' нужно добавить сам запрос."
+SEARCH_NO_RESULTS_TEXT = "По запросу ничего не нашлось."
+SEARCH_ERROR_TEXT = "Не удалось выполнить поиск через SearXNG."
 
 # Звуковой сигнал после wake-word
 BEEP_FREQ = 880
 BEEP_DURATION_SEC = 0.12
 BEEP_VOLUME = 0.25
-BEEP_WAV_PATH = "/tmp/wake_beep.wav"
-
-# Модели STT
-wake_stt = WhisperModel("base", device="cuda", compute_type="float16")
-main_stt = WhisperModel("small", device="cuda", compute_type="float16")
-
-SYSTEM_PROMPT = (
-    "Ты голосовой ассистент. Всегда отвечай по-русски. "
-    "Кратко: 1–3 предложения. Если неясно — задай 1 вопрос. Не используй в ответах markdown, списки, эмодзи. Пиши только текст без всяких пояснений."
-)
 
 messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-MAX_TURNS = 12
-MAX_RESPONSE_TOKENS = 512
+
+# Модели STT
+wake_stt = WhisperModel(WAKE_STT_MODEL, device=STT_DEVICE, compute_type=STT_COMPUTE_TYPE)
+main_stt = WhisperModel(MAIN_STT_MODEL, device=STT_DEVICE, compute_type=STT_COMPUTE_TYPE)
 
 audio_q: "queue.Queue[bytes]" = queue.Queue()
 vad = webrtcvad.Vad(VAD_MODE)
+
+def log_history(kind: str, text: str):
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        with open(HISTORY_PATH, "a", encoding="utf-8") as f:
+            f.write(f"[{ts}] {kind}: {text}\n")
+    except Exception:
+        pass
 
 # =========================
 # AUDIO HELPERS
@@ -196,22 +254,22 @@ def listen_user_text(
     if rms_int16(audio) < MIN_RMS:
         return ""
 
-    text = stt(main_stt, audio, beam_size=1)
+    text = stt(main_stt, audio, beam_size=MAIN_STT_BEAM_SIZE)
     return text if text else ""
 
 # =========================
 # STT / LLM / TTS
 # =========================
 
-def stt(model: WhisperModel, audio_bytes: bytes, language="ru", beam_size: int = 1) -> str:
+def stt(model: WhisperModel, audio_bytes: bytes, language: str = LANGUAGE, beam_size: int = MAIN_STT_BEAM_SIZE) -> str:
     wav_path = wav_from_bytes(audio_bytes)
     segments, _ = model.transcribe(
         wav_path,
         language=language,
         task="transcribe",
-        vad_filter=True,
-        condition_on_previous_text=False,
-        temperature=0.0,
+        vad_filter=STT_USE_VAD_FILTER,
+        condition_on_previous_text=STT_CONDITION_ON_PREVIOUS_TEXT,
+        temperature=STT_TEMPERATURE,
         beam_size=beam_size,
     )
     text = "".join(seg.text for seg in segments).strip().lower()
@@ -233,9 +291,9 @@ def ask_ollama(user_text: str) -> str:
             "model": MODEL_NAME,
             "messages": messages,
             "stream": False,
-            "options": {"temperature": 0.3, "num_predict": MAX_RESPONSE_TOKENS},
+            "options": {"temperature": CHAT_TEMPERATURE, "num_predict": MAX_RESPONSE_TOKENS},
         },
-        timeout=180,
+        timeout=CHAT_TIMEOUT_SEC,
     )
     r.raise_for_status()
     answer = r.json()["message"]["content"].strip()
@@ -304,12 +362,12 @@ def _parse_searxng_rss_response(resp: requests.Response, max_results: int) -> li
 def search_searxng(query: str, max_results: int = SEARCH_RESULTS) -> list[dict]:
     base_params = {
         "q": query,
-        "language": "ru",
-        "safesearch": 1,
+        "language": SEARXNG_LANGUAGE,
+        "safesearch": SEARXNG_SAFESEARCH,
     }
     headers = {
         "Accept": "application/json",
-        "User-Agent": "voice-assistant/1.0 (+searxng-json-client)",
+        "User-Agent": SEARXNG_USER_AGENT,
     }
     last_exc: Exception | None = None
 
@@ -319,7 +377,7 @@ def search_searxng(query: str, max_results: int = SEARCH_RESULTS) -> list[dict]:
                 url,
                 params={**base_params, "format": "json"},
                 headers=headers,
-                timeout=20,
+                timeout=SEARXNG_TIMEOUT_SEC,
             )
             r.raise_for_status()
             payload = _parse_searxng_json_response(r)
@@ -331,7 +389,7 @@ def search_searxng(query: str, max_results: int = SEARCH_RESULTS) -> list[dict]:
                     url,
                     params={**base_params, "format": "rss"},
                     headers=headers,
-                    timeout=20,
+                    timeout=SEARXNG_TIMEOUT_SEC,
                 )
                 r.raise_for_status()
                 results = _parse_searxng_rss_response(r, max_results)
@@ -347,7 +405,7 @@ def search_searxng(query: str, max_results: int = SEARCH_RESULTS) -> list[dict]:
 
 def summarize_search_results(user_query: str, results: list[dict]) -> str:
     if not results:
-        return "По запросу ничего не нашлось."
+        return SEARCH_NO_RESULTS_TEXT
 
     context_lines = []
     for idx, item in enumerate(results, start=1):
@@ -366,11 +424,7 @@ def summarize_search_results(user_query: str, results: list[dict]) -> str:
             "messages": [
                 {
                     "role": "system",
-                    "content": (
-                        "Ты делаешь краткую сводку результатов веб-поиска на русском. "
-                        "Дай 2-4 предложения по сути. Не используй markdown и списки. "
-                        "Если данные противоречивы или слабые, скажи об этом явно."
-                    ),
+                    "content": SEARCH_SUMMARY_SYSTEM_PROMPT,
                 },
                 {
                     "role": "user",
@@ -381,9 +435,9 @@ def summarize_search_results(user_query: str, results: list[dict]) -> str:
                 },
             ],
             "stream": False,
-            "options": {"temperature": 0.2, "num_predict": 240},
+            "options": {"temperature": SEARCH_SUMMARY_TEMPERATURE, "num_predict": SEARCH_SUMMARY_MAX_TOKENS},
         },
-        timeout=120,
+        timeout=SEARCH_SUMMARY_TIMEOUT_SEC,
     )
     r.raise_for_status()
     return r.json()["message"]["content"].strip()
@@ -393,17 +447,31 @@ def web_search_and_summarize(text: str) -> str | None:
     if query is None:
         return None
     if not query:
-        return "После фразы 'найди в интернет' нужно добавить сам запрос."
+        return SEARCH_EMPTY_QUERY_TEXT
     try:
         results = search_searxng(query, SEARCH_RESULTS)
+        log_history("SEARXNG_QUERY", query)
+        if results:
+            lines = []
+            for idx, item in enumerate(results, start=1):
+                title = (item.get("title") or "").strip()
+                url = (item.get("url") or "").strip()
+                snippet = (item.get("content") or "").strip().replace("\n", " ")
+                lines.append(f"{idx}) {title} | {url} | {snippet}")
+            log_history("SEARXNG_RESULTS", " || ".join(lines))
+        else:
+            log_history("SEARXNG_RESULTS", "Пусто")
         return summarize_search_results(query, results)
     except requests.RequestException as exc:
+        log_history("SEARXNG_ERROR", str(exc))
         return (
-            "Не удалось выполнить поиск через SearXNG. "
+            f"{SEARCH_ERROR_TEXT} "
             f"Детали: {exc}. Проверь сервис на localhost:8081."
         )
 
 def speak(text: str):
+    if not text or not text.strip():
+        return
     subprocess.run(
         [PIPER_BIN, "--model", PIPER_MODEL, "--output_file", TTS_WAV_PATH],
         input=text.encode("utf-8"),
@@ -428,16 +496,24 @@ def contains_wake(text: str) -> bool:
     t = text.lower()
     return any(p in t for p in WAKE_PHRASES)
 
-def wait_for_wake():
-    print("🟡 Жду ключевую фразу (например: «ассистент») ...")
+def wait_for_wake() -> bool:
+    print(WAKE_WAIT_TEXT)
+    deadline = None
+    if WAKE_TIMEOUT_SEC and WAKE_TIMEOUT_SEC > 0:
+        deadline = time.monotonic() + WAKE_TIMEOUT_SEC
+
     while True:
-        audio = record_until_silence(WAKE_MAX_SILENCE_BLOCKS)
+        # Короткий timeout, чтобы цикл мог проверять дедлайн и не "залипал".
+        audio = record_until_silence(WAKE_MAX_SILENCE_BLOCKS, start_timeout_sec=WAKE_POLL_START_TIMEOUT_SEC)
+        if deadline is not None and time.monotonic() >= deadline:
+            print(WAKE_MISSED_TEXT)
+            return False
         if not audio:
             continue
         if rms_int16(audio) < WAKE_MIN_RMS:
             continue
 
-        txt = stt(wake_stt, audio)
+        txt = stt(wake_stt, audio, beam_size=WAKE_STT_BEAM_SIZE)
         if not txt:
             continue
 
@@ -446,13 +522,13 @@ def wait_for_wake():
 
         if contains_wake(txt):
             print("🟢 Wake!")
-            return
+            return True
 
         # fallback: если быстрая модель промахнулась, проверяем более точной
-        txt_fallback = stt(main_stt, audio)
+        txt_fallback = stt(main_stt, audio, beam_size=MAIN_STT_BEAM_SIZE)
         if contains_wake(txt_fallback):
             print("🟢 Wake!")
-            return
+            return True
 
 # =========================
 # MAIN
@@ -461,9 +537,10 @@ def wait_for_wake():
 def main():
     print("✅ Ассистент запущен. Ctrl+C для выхода.")
     while True:
-        wait_for_wake()
-        beep()
-        text = listen_user_text("🎤 Говорите команду...")
+        wake_detected = wait_for_wake()
+        if wake_detected:
+            beep()
+        text = listen_user_text(COMMAND_PROMPT_TEXT)
         if not text:
             continue
 
@@ -471,19 +548,23 @@ def main():
         while True:
             # если человек сказал только wakeword и ничего больше
             if contains_wake(text) and len(text.split()) <= 2:
-                answer = "Слушаю."
+                answer = WAKE_ONLY_ANSWER
             else:
                 print("Вы:", text)
+                log_history("USER", text)
                 answer = web_search_and_summarize(text)
                 if answer is None:
                     answer = ask_ollama(text)
+                if not answer or not answer.strip():
+                    answer = EMPTY_MODEL_ANSWER
 
             print("ИИ:", answer)
+            log_history("ASSISTANT", answer)
             speak(answer)
 
             beep()
             text = listen_user_text(
-                "🎤 Доп. вопрос (3 сек)...",
+                FOLLOWUP_PROMPT_TEXT,
                 max_silence_blocks=FOLLOWUP_MAX_SILENCE_BLOCKS,
                 start_timeout_sec=FOLLOWUP_START_TIMEOUT_SEC,
             )
