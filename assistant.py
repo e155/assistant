@@ -6,6 +6,7 @@ import subprocess
 import re
 import xml.etree.ElementTree as ET
 import time
+import html
 from datetime import datetime
 from collections import deque
 import requests
@@ -88,6 +89,11 @@ SEARXNG_LANGUAGE = "ru"
 SEARXNG_SAFESEARCH = 1
 SEARXNG_TIMEOUT_SEC = 20
 SEARXNG_USER_AGENT = "voice-assistant/1.0 (+searxng-json-client)"
+PAGE_FETCH_TIMEOUT_SEC = 12
+PAGE_FETCH_MAX_CHARS = 300000
+PAGE_TEXT_MAX_CHARS = 20000
+SEARCH_MAX_PAGES_TO_READ = 4
+SEARCH_SUMMARY_CONTEXT_MAX_CHARS = 124000
 
 # Системные промпты модели
 SYSTEM_PROMPT = (
@@ -95,9 +101,11 @@ SYSTEM_PROMPT = (
     "Кратко: 1–3 предложения. Если неясно — задай 1 вопрос. Не используй в ответах markdown, списки, эмодзи. Пиши только текст без всяких пояснений."
 )
 SEARCH_SUMMARY_SYSTEM_PROMPT = (
-    "Ты делаешь краткую сводку результатов веб-поиска на русском. "
-    "Суммаризируй результаты поиска и дай ответ по сути вопроса. Не используй markdown и списки. "
-    "Если данные противоречивы или слабые, скажи об этом явно."
+    "Ты делаешь сводку веб-поиска на русском. "
+    "Опирайся в первую очередь на извлеченный текст страниц, а не на сниппеты. "
+    "Ответь по сути запроса в 3-6 предложений простым текстом без markdown, списков и ссылок. "
+    "Если данные спорные или слабо подтверждены, скажи это явно. "
+    "В конце добавь строку Источники"
 )
 
 # Тексты интерфейса/ответов (для быстрой подстройки)
@@ -359,6 +367,66 @@ def _parse_searxng_rss_response(resp: requests.Response, max_results: int) -> li
         results.append({"title": title, "url": link, "content": desc})
     return results
 
+def _clean_text(s: str) -> str:
+    return re.sub(r"\s+", " ", s or "").strip()
+
+def _html_to_text(raw_html: str) -> str:
+    text = re.sub(r"(?is)<(script|style|noscript|svg|iframe).*?>.*?</\1>", " ", raw_html)
+    text = re.sub(r"(?is)<br\s*/?>", "\n", text)
+    text = re.sub(r"(?is)</p>|</div>|</li>|</section>|</article>|</h[1-6]>", "\n", text)
+    text = re.sub(r"(?is)<[^>]+>", " ", text)
+    text = html.unescape(text)
+    text = re.sub(r"[ \t\r\f\v]+", " ", text)
+    text = re.sub(r"\n+", "\n", text)
+    return text.strip()
+
+def _fetch_page_text(url: str) -> str:
+    r = requests.get(
+        url,
+        headers={"User-Agent": SEARXNG_USER_AGENT, "Accept": "text/html,application/xhtml+xml"},
+        timeout=PAGE_FETCH_TIMEOUT_SEC,
+    )
+    r.raise_for_status()
+    content_type = (r.headers.get("content-type") or "").lower()
+    if "html" not in content_type and "text/" not in content_type:
+        raise requests.RequestException(f"Неподдерживаемый content-type страницы: {content_type}")
+    body = (r.text or "")[:PAGE_FETCH_MAX_CHARS]
+    text = _html_to_text(body)
+    text = _clean_text(text)
+    if not text:
+        raise requests.RequestException("Страница пустая после извлечения текста")
+    return text[:PAGE_TEXT_MAX_CHARS]
+
+def build_search_documents(results: list[dict], max_pages: int = SEARCH_MAX_PAGES_TO_READ) -> list[dict]:
+    docs: list[dict] = []
+    for item in results:
+        if len(docs) >= max_pages:
+            break
+        title = _clean_text(item.get("title") or "")
+        url = _clean_text(item.get("url") or "")
+        snippet = _clean_text(item.get("content") or "")
+        if not url:
+            continue
+        try:
+            page_text = _fetch_page_text(url)
+            source_kind = "page"
+        except requests.RequestException:
+            # Fallback: если страницу нельзя прочитать, оставляем сниппет как слабый источник.
+            page_text = snippet
+            source_kind = "snippet"
+        if not page_text:
+            continue
+        docs.append(
+            {
+                "title": title,
+                "url": url,
+                "snippet": snippet,
+                "text": page_text,
+                "source_kind": source_kind,
+            }
+        )
+    return docs
+
 def search_searxng(query: str, max_results: int = SEARCH_RESULTS) -> list[dict]:
     base_params = {
         "q": query,
@@ -403,19 +471,25 @@ def search_searxng(query: str, max_results: int = SEARCH_RESULTS) -> list[dict]:
         raise last_exc
     raise requests.RequestException("SearXNG request failed without explicit error")
 
-def summarize_search_results(user_query: str, results: list[dict]) -> str:
-    if not results:
+def summarize_search_results(user_query: str, docs: list[dict]) -> str:
+    if not docs:
         return SEARCH_NO_RESULTS_TEXT
 
     context_lines = []
-    for idx, item in enumerate(results, start=1):
-        title = (item.get("title") or "").strip()
-        url = (item.get("url") or "").strip()
-        snippet = (item.get("content") or "").strip()
+    for idx, item in enumerate(docs, start=1):
+        title = _clean_text(item.get("title") or "")
+        url = _clean_text(item.get("url") or "")
+        snippet = _clean_text(item.get("snippet") or "")
+        text = _clean_text(item.get("text") or "")
+        source_kind = item.get("source_kind") or "unknown"
         context_lines.append(
-            f"{idx}. Заголовок: {title}\nURL: {url}\nФрагмент: {snippet}"
+            f"{idx}. Заголовок: {title}\n"
+            f"URL: {url}\n"
+            f"Тип источника: {source_kind}\n"
+            f"Сниппет: {snippet}\n"
+            f"Текст страницы: {text}"
         )
-    context = "\n\n".join(context_lines)
+    context = "\n\n".join(context_lines)[:SEARCH_SUMMARY_CONTEXT_MAX_CHARS]
 
     r = requests.post(
         f"{OLLAMA_URL}/api/chat",
@@ -461,7 +535,17 @@ def web_search_and_summarize(text: str) -> str | None:
             log_history("SEARXNG_RESULTS", " || ".join(lines))
         else:
             log_history("SEARXNG_RESULTS", "Пусто")
-        return summarize_search_results(query, results)
+        docs = build_search_documents(results, SEARCH_MAX_PAGES_TO_READ)
+        if docs:
+            doc_lines = []
+            for idx, d in enumerate(docs, start=1):
+                doc_lines.append(
+                    f"{idx}) {d.get('source_kind')} | {d.get('url')} | len={len(d.get('text') or '')}"
+                )
+            log_history("SEARXNG_DOCS", " || ".join(doc_lines))
+        else:
+            log_history("SEARXNG_DOCS", "Пусто")
+        return summarize_search_results(query, docs)
     except requests.RequestException as exc:
         log_history("SEARXNG_ERROR", str(exc))
         return (
