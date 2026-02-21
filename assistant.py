@@ -1,147 +1,331 @@
-import sounddevice as sd
-import numpy as np
+#!/usr/bin/env python3
 import queue
-import webrtcvad
-import requests
-import subprocess
 import tempfile
 import wave
+import subprocess
+from collections import deque
+import requests
+import numpy as np
+import sounddevice as sd
+import webrtcvad
 from faster_whisper import WhisperModel
-from openwakeword.model import Model as WakeWordModel
 
-MODEL_NAME = "gemma3:12b"
-PIPER_MODEL = "/home/user/piper/ru_RU-irina-medium.onnx"  # поменяй user
-PIPER_BIN = "/home/user/piper/piper-tts.sh"  # путь к обёртке piper
+# =========================
+# CONFIG
+# =========================
 
+MODEL_NAME = "gpt-oss:20b"
+OLLAMA_URL = "http://localhost:11434"
 
-WAKEWORD = "hey_jarvis"   # можно поменять на другую доступную
-WAKE_THRESHOLD = 0.6      # 0.4–0.8, чем выше — тем меньше ложных срабатываний
+# Piper wrapper (у тебя уже работает)
+PIPER_BIN = "/home/user/piper/piper-tts.sh"
+PIPER_MODEL = "/home/user/piper/ru_RU-irina-medium.onnx"
+TTS_WAV_PATH = "/tmp/tts.wav"
 
-ww = WakeWordModel(wakeword_models=[WAKEWORD])
+SAMPLERATE = 16000
+BLOCK_MS = 30
+BLOCKSIZE = int(SAMPLERATE * BLOCK_MS / 1000)
 
-def wait_for_wake_word():
-    print(f"🟡 Жду ключевую фразу: {WAKEWORD} ...")
-    block_ms = 80
-    block = int(samplerate * block_ms / 1000)
+# VAD
+VAD_MODE = 2
+WAKE_MAX_SILENCE_BLOCKS = 20      # 20*30ms = 600ms (быстрый отклик wake)
+CMD_MAX_SILENCE_BLOCKS = 100      # 100*30ms = 3000ms (дольше ждать команду)
+FOLLOWUP_MAX_SILENCE_BLOCKS = 35  # 35*30ms = 1050ms (быстрее завершать доп. вопрос)
+FOLLOWUP_START_TIMEOUT_SEC = 3.0  # ждать начало доп. вопроса не дольше 3 сек
+MIN_SPEECH_BLOCKS = 5
+PRE_SPEECH_BLOCKS = 8             # 8*30ms = 240ms, чтобы не резать начало фраз
 
-    with sd.InputStream(samplerate=samplerate, channels=1, dtype="float32", blocksize=block) as stream:
-        while True:
-            data, _ = stream.read(block)       # shape (block, 1)
-            audio = data[:, 0]                 # shape (block,)
+# Анти-галлюцинации
+MIN_AUDIO_SECONDS = 0.6
+MIN_RMS = 180                  # 150–600 подстрой
 
-            scores = ww.predict(audio)         # dict: {wakeword: score}
-            score = float(scores.get(WAKEWORD, 0.0))
+# "Wake word" на Whisper
+WAKE_PHRASES = [
+    "ассистент",
+    "компьютер",
+    "эй ассистент",
+    "слушай ассистент",
+]
+WAKE_MIN_RMS = 160
+WAKE_TIMEOUT_SEC = 0           # 0 = ждать бесконечно
 
-            if score >= WAKE_THRESHOLD:
-                print("🟢 Wake word!")
-                ww.reset()  # сброс внутреннего состояния
-                return
+# Звуковой сигнал после wake-word
+BEEP_FREQ = 880
+BEEP_DURATION_SEC = 0.12
+BEEP_VOLUME = 0.25
+BEEP_WAV_PATH = "/tmp/wake_beep.wav"
 
-
-samplerate = 16000
-block_duration = 30
-vad = webrtcvad.Vad(2)
-q = queue.Queue()
-
-model = WhisperModel("small", device="cuda", compute_type="float16")
-
-
-def callback(indata, frames, time, status):
-    q.put(bytes(indata))
-
-def record_until_silence():
-    voiced_frames = []
-    silence_counter = 0
-    max_silence = 20
-
-    with sd.RawInputStream(samplerate=samplerate,
-                           blocksize=int(samplerate * block_duration / 1000),
-                           dtype='int16',
-                           channels=1,
-                           callback=callback):
-
-        while True:
-            frame = q.get()
-            if vad.is_speech(frame, samplerate):
-                voiced_frames.append(frame)
-                silence_counter = 0
-            else:
-                silence_counter += 1
-                if silence_counter > max_silence:
-                    break
-
-    return b''.join(voiced_frames)
-
-def transcribe(audio_bytes):
-    with tempfile.NamedTemporaryFile(suffix=".wav") as f:
-        wf = wave.open(f.name, 'wb')
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(samplerate)
-        wf.writeframes(audio_bytes)
-        wf.close()
-
-        segments, _ = model.transcribe(f.name, language="ru", task="transcribe")
-
-        text = "".join([seg.text for seg in segments])
-        return text.strip()
+# Модели STT
+wake_stt = WhisperModel("base", device="cuda", compute_type="float16")
+main_stt = WhisperModel("small", device="cuda", compute_type="float16")
 
 SYSTEM_PROMPT = (
-    "Ты голосовой ассистент. "
-    "Всегда отвечай по-русски.  Помни контекст текущего разговора."
-    "Отвечай кратко, 1-3 предложения, без списков, если не попросили. "
-    "Если запрос непонятен — задай 1 уточняющий вопрос."
+    "Ты голосовой ассистент. Всегда отвечай по-русски. "
+    "Кратко: 1–3 предложения. Если неясно — задай 1 вопрос. Не используй в ответах markdown, списки, эмодзи. Пиши только текст без всяких пояснений."
 )
 
 messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-MAX_TURNS = 12  # сколько последних реплик хранить (память)
+MAX_TURNS = 12
+MAX_RESPONSE_TOKENS = 512
+
+audio_q: "queue.Queue[bytes]" = queue.Queue()
+vad = webrtcvad.Vad(VAD_MODE)
+
+# =========================
+# AUDIO HELPERS
+# =========================
+
+def input_callback(indata, frames, time, status):
+    audio_q.put(bytes(indata))
+
+def rms_int16(audio_bytes: bytes) -> float:
+    if not audio_bytes:
+        return 0.0
+    x = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32)
+    return float(np.sqrt(np.mean(x * x)))
+
+def record_until_silence(max_silence_blocks: int, start_timeout_sec: float | None = None) -> bytes:
+    voiced_frames = []
+    pre_roll = deque(maxlen=PRE_SPEECH_BLOCKS)
+    silence_counter = 0
+    speech_blocks = 0
+    started = False
+    blocks_seen = 0
+    start_timeout_blocks = None
+    if start_timeout_sec is not None and start_timeout_sec > 0:
+        start_timeout_blocks = int(start_timeout_sec * 1000 / BLOCK_MS)
+
+    # очистка очереди
+    while not audio_q.empty():
+        try:
+            audio_q.get_nowait()
+        except queue.Empty:
+            break
+
+    with sd.RawInputStream(
+        samplerate=SAMPLERATE,
+        blocksize=BLOCKSIZE,
+        dtype="int16",
+        channels=1,
+        callback=input_callback,
+    ):
+        while True:
+            frame = audio_q.get()
+            if len(frame) != 2 * BLOCKSIZE:
+                continue
+            blocks_seen += 1
+
+            is_speech = vad.is_speech(frame, SAMPLERATE)
+            if not started:
+                pre_roll.append(frame)
+                if is_speech:
+                    started = True
+                    voiced_frames.extend(pre_roll)
+                    speech_blocks += 1
+                    silence_counter = 0
+                elif start_timeout_blocks is not None and blocks_seen >= start_timeout_blocks:
+                    break
+            else:
+                voiced_frames.append(frame)
+                if is_speech:
+                    speech_blocks += 1
+                    silence_counter = 0
+                else:
+                    silence_counter += 1
+                    if silence_counter > max_silence_blocks:
+                        break
+
+    if speech_blocks < MIN_SPEECH_BLOCKS:
+        return b""
+    return b"".join(voiced_frames)
+
+def wav_from_bytes(audio_bytes: bytes) -> str:
+    f = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+    wf = wave.open(f.name, "wb")
+    wf.setnchannels(1)
+    wf.setsampwidth(2)
+    wf.setframerate(SAMPLERATE)
+    wf.writeframes(audio_bytes)
+    wf.close()
+    return f.name
+
+def beep():
+    n = int(SAMPLERATE * BEEP_DURATION_SEC)
+    if n <= 0:
+        return
+
+    t = np.arange(n, dtype=np.float32) / SAMPLERATE
+    tone = (BEEP_VOLUME * np.sin(2 * np.pi * BEEP_FREQ * t))
+    pcm = np.clip(tone * 32767.0, -32768, 32767).astype(np.int16).tobytes()
+
+    wf = wave.open(BEEP_WAV_PATH, "wb")
+    wf.setnchannels(1)
+    wf.setsampwidth(2)
+    wf.setframerate(SAMPLERATE)
+    wf.writeframes(pcm)
+    wf.close()
+
+    try:
+        # aplay уже используется в speak(), обычно стабильнее здесь, чем sd.play/sd.wait
+        subprocess.run(
+            ["aplay", "-q", "-D", "default", BEEP_WAV_PATH],
+            check=False,
+            timeout=2,
+        )
+    except Exception:
+        pass
+
+def listen_user_text(
+    prompt: str,
+    max_silence_blocks: int = CMD_MAX_SILENCE_BLOCKS,
+    start_timeout_sec: float | None = None,
+) -> str:
+    print(prompt)
+    audio = record_until_silence(max_silence_blocks, start_timeout_sec=start_timeout_sec)
+    if not audio:
+        return ""
+
+    min_bytes = int(SAMPLERATE * MIN_AUDIO_SECONDS) * 2
+    if len(audio) < min_bytes:
+        return ""
+
+    if rms_int16(audio) < MIN_RMS:
+        return ""
+
+    text = stt(main_stt, audio, beam_size=1)
+    return text if text else ""
+
+# =========================
+# STT / LLM / TTS
+# =========================
+
+def stt(model: WhisperModel, audio_bytes: bytes, language="ru", beam_size: int = 1) -> str:
+    wav_path = wav_from_bytes(audio_bytes)
+    segments, _ = model.transcribe(
+        wav_path,
+        language=language,
+        task="transcribe",
+        vad_filter=True,
+        condition_on_previous_text=False,
+        temperature=0.0,
+        beam_size=beam_size,
+    )
+    text = "".join(seg.text for seg in segments).strip().lower()
+    return text
+
+def trim_chat_history():
+    global messages
+    limit = 1 + MAX_TURNS * 2
+    if len(messages) > limit:
+        messages = [messages[0]] + messages[-MAX_TURNS * 2:]
 
 def ask_ollama(user_text: str) -> str:
     global messages
-
     messages.append({"role": "user", "content": user_text})
-
+    trim_chat_history()
     r = requests.post(
-        "http://localhost:11434/api/chat",
+        f"{OLLAMA_URL}/api/chat",
         json={
             "model": MODEL_NAME,
             "messages": messages,
             "stream": False,
-            "options": {"temperature": 0.3, "num_predict": 160},
+            "options": {"temperature": 0.3, "num_predict": MAX_RESPONSE_TOKENS},
         },
         timeout=180,
     )
     r.raise_for_status()
     answer = r.json()["message"]["content"].strip()
-
     messages.append({"role": "assistant", "content": answer})
-
-    # Обрезаем историю, чтобы не раздувалась
-    # (оставляем system + последние MAX_TURNS*2 сообщений)
-    if len(messages) > 1 + MAX_TURNS * 2:
-        messages = [messages[0]] + messages[-MAX_TURNS * 2 :]
-
+    trim_chat_history()
     return answer
 
-
-def speak(text):
+def speak(text: str):
     subprocess.run(
-        [PIPER_BIN, "--model", PIPER_MODEL, "--output_file", "/tmp/tts.wav"],
+        [PIPER_BIN, "--model", PIPER_MODEL, "--output_file", TTS_WAV_PATH],
         input=text.encode("utf-8"),
         check=True,
     )
-    subprocess.run(["aplay", "-D", "default", "/tmp/tts.wav"], check=False)
+    player = subprocess.Popen(["aplay", "-D", "default", TTS_WAV_PATH])
+    try:
+        player.wait()
+    except KeyboardInterrupt:
+        try:
+            player.terminate()
+        except Exception:
+            pass
+        raise
 
-while True:
-    print("🎤 Говорите...")
-    audio = record_until_silence()
-    text = transcribe(audio)
-    print("Вы:", text)
+# =========================
+# WAKE LOOP
+# =========================
 
-    if not text:
-        continue
+def contains_wake(text: str) -> bool:
+    # простая проверка: наличие любой ключевой фразы как подстроки
+    t = text.lower()
+    return any(p in t for p in WAKE_PHRASES)
 
-    answer = ask_ollama(text)
-    print("ИИ:", answer)
+def wait_for_wake():
+    print("🟡 Жду ключевую фразу (например: «ассистент») ...")
+    while True:
+        audio = record_until_silence(WAKE_MAX_SILENCE_BLOCKS)
+        if not audio:
+            continue
+        if rms_int16(audio) < WAKE_MIN_RMS:
+            continue
 
-    speak(answer)
+        txt = stt(wake_stt, audio)
+        if not txt:
+            continue
+
+        # отладка (можно выключить)
+        # print(f"[wake-stt] {txt}")
+
+        if contains_wake(txt):
+            print("🟢 Wake!")
+            return
+
+        # fallback: если быстрая модель промахнулась, проверяем более точной
+        txt_fallback = stt(main_stt, audio)
+        if contains_wake(txt_fallback):
+            print("🟢 Wake!")
+            return
+
+# =========================
+# MAIN
+# =========================
+
+def main():
+    print("✅ Ассистент запущен. Ctrl+C для выхода.")
+    while True:
+        wait_for_wake()
+        beep()
+        text = listen_user_text("🎤 Говорите команду...")
+        if not text:
+            continue
+
+        # Диалог продолжается без wake-word, пока пользователь задает доп. вопросы
+        while True:
+            # если человек сказал только wakeword и ничего больше
+            if contains_wake(text) and len(text.split()) <= 2:
+                answer = "Слушаю."
+            else:
+                print("Вы:", text)
+                answer = ask_ollama(text)
+
+            print("ИИ:", answer)
+            speak(answer)
+
+            beep()
+            text = listen_user_text(
+                "🎤 Доп. вопрос (3 сек)...",
+                max_silence_blocks=FOLLOWUP_MAX_SILENCE_BLOCKS,
+                start_timeout_sec=FOLLOWUP_START_TIMEOUT_SEC,
+            )
+            if not text:
+                break
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nВыход.")
