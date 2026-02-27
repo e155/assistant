@@ -6,13 +6,13 @@ import subprocess
 import re
 import xml.etree.ElementTree as ET
 import time
-import html
 from datetime import datetime
 from collections import deque
 import requests
 import numpy as np
 import sounddevice as sd
 import webrtcvad
+import trafilatura
 from faster_whisper import WhisperModel
 
 # =========================
@@ -94,6 +94,9 @@ PAGE_FETCH_MAX_CHARS = 300000
 PAGE_TEXT_MAX_CHARS = 20000
 SEARCH_MAX_PAGES_TO_READ = 4
 SEARCH_SUMMARY_CONTEXT_MAX_CHARS = 124000
+SEARCH_SUMMARY_MAX_PAGE_SOURCES = 4
+SEARCH_SUMMARY_MAX_SNIPPET_SOURCES = 3
+SEARCH_SUMMARY_TEXT_PER_SOURCE_MAX_CHARS = 10000
 
 # Системные промпты модели
 SYSTEM_PROMPT = (
@@ -101,11 +104,13 @@ SYSTEM_PROMPT = (
     "Кратко: 1–3 предложения. Если неясно — задай 1 вопрос. Не используй в ответах markdown, списки, эмодзи. Пиши только текст без всяких пояснений."
 )
 SEARCH_SUMMARY_SYSTEM_PROMPT = (
-    "Ты делаешь сводку веб-поиска на русском. "
-    "Опирайся в первую очередь на извлеченный текст страниц, а не на сниппеты. "
-    "Ответь по сути запроса в 3-6 предложений простым текстом без markdown, списков и ссылок. "
-    "Если данные спорные или слабо подтверждены, скажи это явно. "
-    "В конце добавь строку Источники"
+    "Ты делаешь сводку веб-поиска на русском.\n"
+    "Правила:\n"
+    "1) Основной источник — поля 'Текст страницы' где Тип источника = page.\n"
+    "2) Если у источника Тип=snippet, используй его ТОЛЬКО если нет page-источников по теме.\n"
+    "3) Не выдумывай фактов: если в тексте нет версии/даты/цифры — так и скажи.\n"
+    "Формат ответа:\n"
+    "A) Короткий ответ (3–6 предложений).\n"
 )
 
 # Тексты интерфейса/ответов (для быстрой подстройки)
@@ -370,16 +375,6 @@ def _parse_searxng_rss_response(resp: requests.Response, max_results: int) -> li
 def _clean_text(s: str) -> str:
     return re.sub(r"\s+", " ", s or "").strip()
 
-def _html_to_text(raw_html: str) -> str:
-    text = re.sub(r"(?is)<(script|style|noscript|svg|iframe).*?>.*?</\1>", " ", raw_html)
-    text = re.sub(r"(?is)<br\s*/?>", "\n", text)
-    text = re.sub(r"(?is)</p>|</div>|</li>|</section>|</article>|</h[1-6]>", "\n", text)
-    text = re.sub(r"(?is)<[^>]+>", " ", text)
-    text = html.unescape(text)
-    text = re.sub(r"[ \t\r\f\v]+", " ", text)
-    text = re.sub(r"\n+", "\n", text)
-    return text.strip()
-
 def _fetch_page_text(url: str) -> str:
     r = requests.get(
         url,
@@ -391,7 +386,14 @@ def _fetch_page_text(url: str) -> str:
     if "html" not in content_type and "text/" not in content_type:
         raise requests.RequestException(f"Неподдерживаемый content-type страницы: {content_type}")
     body = (r.text or "")[:PAGE_FETCH_MAX_CHARS]
-    text = _html_to_text(body)
+    text = trafilatura.extract(
+        body,
+        url=url,
+        output_format="txt",
+        include_tables=True,
+        include_comments=False,
+        deduplicate=True,
+    ) or ""
     text = _clean_text(text)
     if not text:
         raise requests.RequestException("Страница пустая после извлечения текста")
@@ -475,12 +477,22 @@ def summarize_search_results(user_query: str, docs: list[dict]) -> str:
     if not docs:
         return SEARCH_NO_RESULTS_TEXT
 
+    page_docs = [d for d in docs if (d.get("source_kind") or "").lower() == "page"]
+    snippet_docs = [d for d in docs if (d.get("source_kind") or "").lower() != "page"]
+
+    if page_docs:
+        selected_docs = page_docs[:SEARCH_SUMMARY_MAX_PAGE_SOURCES]
+        corpus_mode = "page"
+    else:
+        selected_docs = snippet_docs[:SEARCH_SUMMARY_MAX_SNIPPET_SOURCES]
+        corpus_mode = "snippet-fallback"
+
     context_lines = []
-    for idx, item in enumerate(docs, start=1):
+    for idx, item in enumerate(selected_docs, start=1):
         title = _clean_text(item.get("title") or "")
         url = _clean_text(item.get("url") or "")
         snippet = _clean_text(item.get("snippet") or "")
-        text = _clean_text(item.get("text") or "")
+        text = _clean_text(item.get("text") or "")[:SEARCH_SUMMARY_TEXT_PER_SOURCE_MAX_CHARS]
         source_kind = item.get("source_kind") or "unknown"
         context_lines.append(
             f"{idx}. Заголовок: {title}\n"
@@ -489,7 +501,13 @@ def summarize_search_results(user_query: str, docs: list[dict]) -> str:
             f"Сниппет: {snippet}\n"
             f"Текст страницы: {text}"
         )
-    context = "\n\n".join(context_lines)[:SEARCH_SUMMARY_CONTEXT_MAX_CHARS]
+    context = (
+        f"Режим корпуса: {corpus_mode}\n"
+        f"Всего документов: {len(docs)}\n"
+        f"Page-источников: {len(page_docs)}\n"
+        f"Snippet-источников: {len(snippet_docs)}\n\n"
+        f"{'\n\n'.join(context_lines)}"
+    )[:SEARCH_SUMMARY_CONTEXT_MAX_CHARS]
 
     r = requests.post(
         f"{OLLAMA_URL}/api/chat",
